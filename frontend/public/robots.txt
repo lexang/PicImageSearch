@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+
+# 上线后将下方域名替换为你的正式域名
+# Sitemap: https://your-domain.com/sitemap.xml
