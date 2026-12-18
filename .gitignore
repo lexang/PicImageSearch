@@ -141,6 +141,7 @@ cython_debug/
 
 .idea/
 node_modules
+*.tsbuildinfo
 .pdm-python
 
 tests/cassettes
