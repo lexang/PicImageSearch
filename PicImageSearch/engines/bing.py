@@ -1,5 +1,6 @@
 import re
 from base64 import b64decode, b64encode
+from html import unescape
 from json import dumps as json_dumps
 from json import loads as json_loads
 from pathlib import Path
@@ -111,10 +112,14 @@ class Bing(BaseSearchEngine[BingResponse]):
         resp = await self._send_request(method="post", endpoint=endpoint, files=files)
 
         # Extract session key and image signature from response
-        self._session_key = re.search(r"skey=([^&]+)", resp.text)[1]
-        self._image_signature = re.search(r"imageSignature&quot;:&quot;(.+?)&quot;", resp.text)[1]
+        skey_match = re.search(r"skey=([^&\"']+)", resp.text)
+        sig_match = re.search(r"imageSignature&quot;:&quot;([^&]+?)&quot;", resp.text)
+        self._session_key = skey_match[1] if skey_match else None
+        self._image_signature = sig_match[1] if sig_match else None
 
-        # Extract BCID from response
+        # Extract BCID from response (current Bing uses plain bcid=, older used bcid_ prefix)
+        if match := re.search(r"bcid=([A-Za-z0-9-_.]+)", resp.text):
+            return match[1], str(resp.url)
         if match := re.search(r"(bcid_[A-Za-z0-9-.]+)", resp.text):
             return match[1], str(resp.url)
 
@@ -123,16 +128,16 @@ class Bing(BaseSearchEngine[BingResponse]):
     async def _get_insights(self, bcid: str | None = None, image_url: str | None = None) -> dict[str, Any]:
         """Retrieves image insights from Bing using either BCID or image URL.
 
-        This method handles two search scenarios:
-        1. Search by image URL directly
-            2. Search by BCID (obtained after uploading an image)
+        Current Bing flow: the knowledge API returns a new ``imageInsightsToken``
+        (and empty tags), so we follow it to the visual search page and parse the
+        results embedded in ``<a class="iusc" m="{...}">`` blocks.
 
         Args:
             bcid (Optional[str]): The BCID (Bing Correlation ID) retrieved after uploading an image.
             image_url (Optional[str]): The URL of the image to search for.
 
         Returns:
-            dict: The JSON response containing insights about the image.
+            dict: The parsed insights in BingResponse-compatible structure.
 
         Raises:
             ValueError: If neither bcid nor image_url is provided.
@@ -186,7 +191,42 @@ class Bing(BaseSearchEngine[BingResponse]):
         }
         resp = await self._send_request(method="post", endpoint=endpoint, headers=headers, params=params, files=files)
 
-        return json_loads(resp.text)
+        resp_json = json_loads(resp.text)
+
+        # Follow the returned imageInsightsToken to the visual search result page.
+        if new_token := (resp_json.get("image") or {}).get("imageInsightsToken"):
+            page = await self._send_request(
+                method="get",
+                url=f"{self.base_url}/images/search?insightsToken={new_token}",
+            )
+            return self._parse_iusc_html(page.text)
+
+        return resp_json
+
+    def _parse_iusc_html(self, html: str) -> dict[str, Any]:
+        """Parse Bing visual search results embedded in ``<a class="iusc" m="{...}">`` blocks.
+
+        Returns a dict shaped like Bing's knowledge API response so it can be
+        consumed by :class:`BingResponse` without changes.
+        """
+        items: list[dict[str, str]] = []
+        for m in re.finditer(r'class="[^"]*iusc[^"]*"[^>]*?\bm="(\{.+?\})"', html):
+            try:
+                data = json_loads(unescape(m.group(1)))
+            except Exception:
+                continue
+            items.append(
+                {
+                    "name": data.get("title", "") or "",
+                    "thumbnailUrl": data.get("turl", "") or "",
+                    "hostPageUrl": data.get("purl", "") or "",
+                    "contentUrl": data.get("murl", "") or "",
+                }
+            )
+
+        if not items:
+            return {}
+        return {"tags": [{"actions": [{"actionType": "VisualSearch", "data": {"value": items}}]}]}
 
     @override
     async def search(
@@ -225,7 +265,8 @@ class Bing(BaseSearchEngine[BingResponse]):
                 f"&q=imgurl:{url}&idpbck=1"
             )
             resp = await self._send_request(method="GET", url=resp_url)
-            self._image_signature = re.search(r"imageSignature&quot;:&quot;(.+?)&quot;", resp.text)[1]
+            sig_match = re.search(r"imageSignature&quot;:&quot;(.+?)&quot;", resp.text)
+            self._image_signature = sig_match[1] if sig_match else None
             resp_json = await self._get_insights(image_url=url)
 
         elif file:

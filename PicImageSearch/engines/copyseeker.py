@@ -6,6 +6,7 @@ from typing_extensions import override
 
 from ..constants import COPYSEEKER_CONSTANTS
 from ..model import CopyseekerResponse
+from ..network import ClientManager
 from ..utils import read_file
 from .base import BaseSearchEngine
 
@@ -28,56 +29,45 @@ class Copyseeker(BaseSearchEngine[CopyseekerResponse]):
         """
         super().__init__(base_url, **request_kwargs)
 
-    async def _get_discovery_id(self, url: str | None = None, file: str | bytes | Path | None = None) -> str | None:
-        """Retrieves a discovery ID from Copyseeker for image search.
+    async def _get_discovery_id(
+        self,
+        client,
+        url: str | None = None,
+        file: str | bytes | Path | None = None,
+    ) -> str | None:
+        """Retrieves a discovery ID using a shared AsyncClient."""
+        # 1. Prime session cookies (get ARRAffinity / NEXT_LOCALE)
+        await client.get(f"{self.base_url}/reverse-image-search")
 
-        This method handles two search scenarios:
-            1. Search by image URL
-            2. Search by uploading a local image file
+        # 2. Obtain token cookie (authentication required by Copyseeker)
+        token_headers = {"content-type": "text/plain;charset=UTF-8", "next-action": COPYSEEKER_CONSTANTS["SET_COOKIE_TOKEN"]}
+        await client.post(
+            f"{self.base_url}/reverse-image-search",
+            headers=token_headers,
+            content=b"[]",
+        )
 
-        Args:
-            url (Optional[str]): URL of the image to search.
-            file (Union[str, bytes, Path, None]): Local image file, can be a path string, bytes data, or Path object.
-
-        Returns:
-            Optional[str]: The discovery ID if successful, None otherwise.
-
-        Note:
-            - The discovery ID is required for retrieving search results.
-        """
-
-        headers = {"content-type": "text/plain;charset=UTF-8", "next-action": COPYSEEKER_CONSTANTS["SET_COOKIE_TOKEN"]}
-        data = "[]"
         discovery_id = None
         resp = None
 
-        # Set cookie token
-        await self._send_request(
-            method="post",
-            headers=headers,
-            data=data,
-        )
-
         if url:
             data = [{"discoveryType": "ReverseImageSearch", "imageUrl": url}]
-            headers = {"next-action": COPYSEEKER_CONSTANTS["URL_SEARCH_TOKEN"]}
-
-            resp = await self._send_request(
-                method="post",
+            headers = {"content-type": "text/plain;charset=UTF-8", "next-action": COPYSEEKER_CONSTANTS["URL_SEARCH_TOKEN"]}
+            resp = await client.post(
+                f"{self.base_url}/reverse-image-search",
                 headers=headers,
                 json=data,
             )
 
         elif file:
             files = {
-                "1_file": ("image.jpg", read_file(file), "image/jpeg"),
-                "1_discoveryType": (None, "ReverseImageSearch"),
+                "_1_file": ("image.jpg", read_file(file), "image/jpeg"),
+                "_1_discoveryType": (None, "ReverseImageSearch"),
                 "0": (None, '["$K1"]'),
             }
             headers = {"next-action": COPYSEEKER_CONSTANTS["FILE_UPLOAD_TOKEN"]}
-
-            resp = await self._send_request(
-                method="post",
+            resp = await client.post(
+                f"{self.base_url}/reverse-image-search",
                 headers=headers,
                 files=files,
             )
@@ -100,53 +90,45 @@ class Copyseeker(BaseSearchEngine[CopyseekerResponse]):
     ) -> CopyseekerResponse:
         """Performs a reverse image search on Copyseeker.
 
-        This method supports two ways of searching:
-            1. Search by image URL
-            2. Search by uploading a local image file
-
-        The search process involves two steps:
-            1. Obtaining a discovery ID
-            2. Retrieving search results using the discovery ID
-
         Args:
             url (Optional[str]): URL of the image to search.
-            file (Union[str, bytes, Path, None]): Local image file, can be a path string, bytes data, or Path object.
+            file (Union[str, bytes, Path, None]): Local image file.
             **kwargs (Any): Additional arguments passed to the parent class.
 
         Returns:
             CopyseekerResponse: An object containing search results and metadata.
-                Returns an empty response if discovery ID cannot be obtained.
-
-        Raises:
-            ValueError: If neither `url` nor `file` is provided.
-
-        Note:
-            - Only one of `url` or `file` should be provided.
-            - The search process involves multiple HTTP requests to Copyseeker's API.
         """
         if not url and not file:
             raise ValueError("Either 'url' or 'file' must be provided")
 
-        discovery_id = await self._get_discovery_id(url, file)
-        if discovery_id is None:
-            return CopyseekerResponse({}, "")
+        # Use a single shared client so cookies persist across all requests
+        async with ClientManager(
+            self.client,
+            self.proxies,
+            self.headers,
+            self.cookies,
+            self.timeout,
+            self.verify_ssl,
+            self.http2,
+        ) as client:
+            discovery_id = await self._get_discovery_id(client, url, file)
+            if discovery_id is None:
+                return CopyseekerResponse({}, "")
 
-        data = [{"discoveryId": discovery_id, "hasBlocker": False}]
-        headers = {"next-action": COPYSEEKER_CONSTANTS["GET_RESULTS_TOKEN"]}
+            data = [{"discoveryId": discovery_id, "hasBlocker": False}]
+            headers = {"content-type": "text/plain;charset=UTF-8", "next-action": COPYSEEKER_CONSTANTS["GET_RESULTS_TOKEN"]}
 
-        resp = await self._send_request(
-            method="post",
-            endpoint="discovery",
-            headers=headers,
-            json=data,
-        )
+            resp = await client.post(
+                f"{self.base_url}/reverse-image-search/discovery",
+                headers=headers,
+                json=data,
+            )
 
-        resp_json = {}
+            resp_json = {}
+            for line in resp.text.splitlines():
+                line = line.strip()
+                if line.startswith("1:{"):
+                    resp_json = json_loads(line[2:])
+                    break
 
-        for line in resp.text.splitlines():
-            line = line.strip()
-            if line.startswith("1:{"):
-                resp_json = json_loads(line[2:])
-                break
-
-        return CopyseekerResponse(resp_json, resp.url)
+            return CopyseekerResponse(resp_json, resp.url)
