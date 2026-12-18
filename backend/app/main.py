@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import uuid
 from collections.abc import AsyncIterator
@@ -12,7 +13,8 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 # 确保无论在仓库根目录还是 backend/ 目录运行，都能找到本地 PicImageSearch SDK
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -36,6 +38,14 @@ from .ratelimit import (  # noqa: E402
     verify_turnstile_token,
 )
 from .schemas import EngineSearchOutcome, HealthResponse, SearchResponse  # noqa: E402
+
+
+def _resolve_frontend_dist() -> Path:
+    """定位前端构建产物目录（用于单容器一体化部署，如 Hugging Face Spaces）。"""
+    env_dir = os.getenv("FRONTEND_DIST_DIR")
+    if env_dir:
+        return Path(env_dir)
+    return _REPO_ROOT / "frontend" / "dist"
 
 
 def _format_sse(event: str, payload: dict[str, Any]) -> str:
@@ -163,13 +173,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return selected_engines, build_url_fingerprint(cleaned_url), None, cleaned_url
 
     @application.get("/", include_in_schema=False)
-    async def root() -> dict[str, Any]:
-        return {
-            "service": cfg.app_name,
-            "version": cfg.app_version,
-            "health": "/api/health",
-            "engines": "/api/engines",
-        }
+    async def root() -> Any:
+        index_html = _resolve_frontend_dist() / "index.html"
+        if index_html.is_file():
+            return FileResponse(index_html)
+        return JSONResponse(
+            {
+                "service": cfg.app_name,
+                "version": cfg.app_version,
+                "health": "/api/health",
+                "engines": "/api/engines",
+            }
+        )
 
     @application.get("/api/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
@@ -298,6 +313,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    # 若存在已构建的前端静态产物，自动挂载为一体化站点（兼容 Hugging Face Spaces 7860 端口）
+    dist_dir = _resolve_frontend_dist().resolve()
+    assets_dir = dist_dir / "assets"
+    if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
+        if assets_dir.is_dir():
+            application.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+        @application.get("/{full_path:path}", include_in_schema=False)
+        async def serve_frontend_routes(full_path: str) -> FileResponse:
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found")
+
+            cleaned = full_path.strip("/")
+            # 优先匹配精确静态文件（robots.txt / sitemap.xml / ads.txt 等）
+            candidate = (dist_dir / cleaned).resolve()
+            if candidate.is_relative_to(dist_dir) and candidate.is_file():
+                return FileResponse(candidate)
+
+            # 其次匹配独立预生成 SEO 落地页（dist/<route>/index.html）
+            route_index = (dist_dir / cleaned / "index.html").resolve()
+            if route_index.is_relative_to(dist_dir) and route_index.is_file():
+                return FileResponse(route_index)
+
+            return FileResponse(dist_dir / "index.html")
 
     return application
 
